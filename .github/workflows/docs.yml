@@ -49,6 +49,7 @@ jobs:
       - name: Deploy versioned docs (release)
         if: github.event_name == 'release'
         run: |
-          VERSION=${GITHUB_REF_NAME}
+          # Tags are named v0.5.0, docs versions 0.5.0, as the push job names them.
+          VERSION=${GITHUB_REF_NAME#v}
           mike deploy --push --update-aliases "${VERSION}" latest
           mike set-default latest --push
