@@ -14,9 +14,9 @@ on the API and not on a provider.
 
 > [!NOTE]
 > Ported from [spring-ai-typesafe](https://github.com/spring-ai-community/spring-ai-typesafe),
-> where these components were tied to the TypeSafe client. Not released yet.
+> where these components were tied to the TypeSafe client.
 > To move an application over, see
-> [Coming from spring-ai-typesafe](https://spring-ai-community.github.io/spring-ai-decision-extensions/latest-snapshot/migration/).
+> [Coming from spring-ai-typesafe](https://spring-ai-community.github.io/spring-ai-decision-extensions/latest/migration/).
 
 ## What is in it
 
@@ -49,7 +49,7 @@ Import the BOM, then declare the artifacts without versions:
         <dependency>
             <groupId>org.springaicommunity</groupId>
             <artifactId>spring-ai-decision-bom</artifactId>
-            <version>0.6.0-SNAPSHOT</version>
+            <version>0.5.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -108,7 +108,7 @@ model, so every reply is screened before it is judged, retried or stored.
 The full documentation is published at
 [spring-ai-community.github.io/spring-ai-decision-extensions](https://spring-ai-community.github.io/spring-ai-decision-extensions/):
 the concepts, a page per component, testing support and a
-[guide for moving from `spring-ai-typesafe`](https://spring-ai-community.github.io/spring-ai-decision-extensions/latest-snapshot/migration/).
+[guide for moving from `spring-ai-typesafe`](https://spring-ai-community.github.io/spring-ai-decision-extensions/latest/migration/).
 
 Its sources are in [`docs/`](docs/index.md). It is a
 [MkDocs Material](https://squidfunk.github.io/mkdocs-material/) site, to preview locally:
