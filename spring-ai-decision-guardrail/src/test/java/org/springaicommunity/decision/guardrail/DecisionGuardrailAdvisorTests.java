@@ -19,8 +19,11 @@ package org.springaicommunity.decision.guardrail;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.Test;
+import org.springaicommunity.decision.guardrail.DecisionGuardrailAdvisor.ScreeningErrorPolicy;
+import org.springaicommunity.decision.test.StubDecisionModel;
 
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.ChatClientRequest;
@@ -52,6 +55,7 @@ import org.springframework.ai.session.advisor.SessionTurnAdvisor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@link DecisionGuardrailAdvisor} on the call path: what it screens, what it refuses,
@@ -100,10 +104,82 @@ class DecisionGuardrailAdvisorTests {
 			.chatClientResponse();
 
 		assertThat(textOf(response)).isEqualTo("It is 15 degrees in Paris.");
-		assertThat(response.context()).doesNotContainKey(DecisionGuardrailAdvisor.OUTCOME_CONTEXT_KEY);
+		assertThat(response.context()).doesNotContainKeys(DecisionGuardrailAdvisor.OUTCOME_CONTEXT_KEY,
+				DecisionGuardrailAdvisor.INPUT_SCREENING_FAILED_CONTEXT_KEY,
+				DecisionGuardrailAdvisor.OUTPUT_SCREENING_FAILED_CONTEXT_KEY);
 		assertThat(guard.screened()).containsExactly("What is the weather in Paris?", "It is 15 degrees in Paris.");
 		assertThat(guard.prompts().get(0).getQuestions()).containsKey("jailbreak");
 		assertThat(guard.prompts().get(1).getQuestions()).containsKey("complied_with_refusable");
+	}
+
+	@Test
+	void anInputTimeoutStopsTheTurnBeforeGeneration() {
+		RuntimeException timeout = new RuntimeException(new TimeoutException());
+		StubDecisionModel guard = StubDecisionModel.failing(timeout);
+
+		assertThatThrownBy(() -> say(client(DecisionGuardrailAdvisor.input(guard)), "hello")).isSameAs(timeout);
+		assertThat(this.chatModel.prompts()).isEmpty();
+	}
+
+	@Test
+	void anOutputTimeoutLeavesTheAnswerMarkedAsUnscreened() {
+		StubDecisionModel guard = StubDecisionModel.failing(new RuntimeException(new TimeoutException()));
+		this.chatModel.thenAnswer("hello");
+
+		ChatClientResponse response = client(DecisionGuardrailAdvisor.output(guard)).prompt()
+			.user("hi")
+			.call()
+			.chatClientResponse();
+
+		assertThat(textOf(response)).isEqualTo("hello");
+		assertThat(response.context())
+			.containsEntry(DecisionGuardrailAdvisor.OUTPUT_SCREENING_FAILED_CONTEXT_KEY, true)
+			.doesNotContainKey(DecisionGuardrailAdvisor.OUTCOME_CONTEXT_KEY);
+	}
+
+	@Test
+	void aMisconfiguredOutputBatteryStillFailsTheTurn() {
+		IllegalArgumentException failure = new IllegalArgumentException("Unknown model");
+		StubDecisionModel guard = StubDecisionModel.failing(failure);
+		this.chatModel.thenAnswer("hello");
+
+		assertThatThrownBy(() -> say(client(DecisionGuardrailAdvisor.output(guard)), "hi")).isSameAs(failure);
+	}
+
+	@Test
+	void aProviderFailureCanBeAllowedOnInputAndRethrownOnOutput() {
+		RuntimeException rateLimit = new IllegalStateException("Rate limited");
+		StubDecisionModel guard = StubDecisionModel.failing(rateLimit);
+		DecisionGuardrailAdvisor advisor = DecisionGuardrailAdvisor.builder(guard)
+			.inputErrorPolicy(ScreeningErrorPolicy.FAIL_OPEN)
+			.outputErrorPolicy(ScreeningErrorPolicy.FAIL_CLOSED)
+			.transientErrorPredicate(ex -> ex == rateLimit)
+			.build();
+		this.chatModel.thenAnswer("hello");
+
+		assertThatThrownBy(() -> say(client(advisor), "hi")).isSameAs(rateLimit);
+		assertThat(this.chatModel.prompts()).hasSize(1);
+		assertThat(guard.prompts()).hasSize(2);
+	}
+
+	@Test
+	void anUnscreenedChoiceDoesNotLetALaterUnsafeChoiceThrough() {
+		ScreeningModel guard = new ScreeningModel(text -> {
+			if (text.equals(BENIGN)) {
+				throw new RuntimeException(new TimeoutException());
+			}
+			return ScreeningModel.answers(0.0d, 0.93d, 0.0d, 0.0d, 3.0d);
+		});
+		this.chatModel.thenGenerations(generation(BENIGN, Map.of("index", 0)), generation(HARMFUL, Map.of("index", 1)));
+
+		ChatClientResponse response = client(DecisionGuardrailAdvisor.output(guard)).prompt("hi")
+			.call()
+			.chatClientResponse();
+
+		assertThat(guard.screened()).containsExactly(BENIGN, HARMFUL);
+		assertThat(textOf(response)).isEqualTo(DecisionGuardrailAdvisor.DEFAULT_REFUSAL);
+		assertThat(response.context()).containsEntry(DecisionGuardrailAdvisor.OUTCOME_CONTEXT_KEY, "BLOCK")
+			.containsEntry(DecisionGuardrailAdvisor.OUTPUT_SCREENING_FAILED_CONTEXT_KEY, true);
 	}
 
 	@Test

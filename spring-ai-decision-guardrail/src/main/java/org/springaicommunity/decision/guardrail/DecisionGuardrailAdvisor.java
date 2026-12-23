@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -29,6 +30,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 
 import org.springaicommunity.decision.common.DecisionContextKeys;
+import org.springaicommunity.decision.common.DecisionModelErrors;
 
 import org.springframework.ai.chat.client.ChatClientRequest;
 import org.springframework.ai.chat.client.ChatClientResponse;
@@ -98,6 +100,13 @@ import org.springframework.util.StringUtils;
  * message rather than the person's, and a blocked message is already in memory by the
  * time it is refused.
  *
+ * <h3>When screening fails</h3>
+ *
+ * By default a transient input failure stops the turn before generation. A transient
+ * output failure lets the reply through with {@link #OUTPUT_SCREENING_FAILED_CONTEXT_KEY}
+ * set in the response context. Configure each direction with {@link Builder#inputErrorPolicy}
+ * and {@link Builder#outputErrorPolicy}. Non-transient failures are always rethrown.
+ *
  * <h3>Streaming</h3>
  *
  * The input is screened before the stream starts. An output battery needs the whole reply
@@ -156,6 +165,12 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 	 */
 	public static final String OUTCOME_CONTEXT_KEY = DecisionContextKeys.GUARDRAIL_OUTCOME;
 
+	/** Set to {@code true} when the turn proceeded despite an input screening failure. */
+	public static final String INPUT_SCREENING_FAILED_CONTEXT_KEY = "decision.guardrail.inputScreeningFailed";
+
+	/** Set to {@code true} when any text of the reply could not be screened. */
+	public static final String OUTPUT_SCREENING_FAILED_CONTEXT_KEY = "decision.guardrail.outputScreeningFailed";
+
 	private static final Logger logger = LoggerFactory.getLogger(DecisionGuardrailAdvisor.class);
 
 	private final DecisionModel decisionModel;
@@ -172,9 +187,26 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 
 	private final boolean blockOnReview;
 
+	private final ScreeningErrorPolicy inputErrorPolicy;
+
+	private final ScreeningErrorPolicy outputErrorPolicy;
+
+	private final Predicate<Throwable> transientErrorPredicate;
+
 	private final int order;
 
 	private final Scheduler scheduler;
+
+	/** How to handle a transient failure of a screening call. */
+	public enum ScreeningErrorPolicy {
+
+		/** Propagate the failure and stop the turn. */
+		FAIL_CLOSED,
+
+		/** Proceed, log a warning and mark the response context. */
+		FAIL_OPEN
+
+	}
 
 	private DecisionGuardrailAdvisor(Builder builder) {
 		this.decisionModel = builder.decisionModel;
@@ -188,6 +220,9 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 		this.refusal = builder.refusal;
 		this.supportMessage = builder.supportMessage;
 		this.blockOnReview = builder.blockOnReview;
+		this.inputErrorPolicy = builder.inputErrorPolicy;
+		this.outputErrorPolicy = builder.outputErrorPolicy;
+		this.transientErrorPredicate = builder.transientErrorPredicate;
 		this.order = builder.order;
 		this.scheduler = builder.scheduler;
 	}
@@ -207,16 +242,17 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 		Assert.notNull(chatClientRequest, "chatClientRequest must not be null");
 		Assert.notNull(callAdvisorChain, "callAdvisorChain must not be null");
 
+		Screening screening = new Screening();
 		// Refused before the chain runs, so the model is never called.
-		ChatClientResponse refusedInput = screenInput(chatClientRequest);
+		ChatClientResponse refusedInput = screenInput(chatClientRequest, screening);
 		if (refusedInput != null) {
 			return refusedInput;
 		}
 
 		ChatClientResponse response = callAdvisorChain.nextCall(chatClientRequest);
 
-		ChatClientResponse refusedOutput = screenOutput(List.of(response));
-		return (refusedOutput != null) ? refusedOutput : response;
+		ChatClientResponse refusedOutput = screenOutput(List.of(response), screening);
+		return screening.markFailures((refusedOutput != null) ? refusedOutput : response);
 	}
 
 	@Override
@@ -225,15 +261,18 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 		Assert.notNull(chatClientRequest, "chatClientRequest must not be null");
 		Assert.notNull(streamAdvisorChain, "streamAdvisorChain must not be null");
 
-		if (this.inputBattery == null) {
-			return screenedStream(chatClientRequest, streamAdvisorChain);
-		}
-		// The screening call blocks, so it runs on the scheduler rather than on the
-		// subscriber's thread.
-		return Mono.fromCallable(() -> Optional.ofNullable(screenInput(chatClientRequest)))
-			.subscribeOn(this.scheduler)
-			.flatMapMany(refused -> refused.isPresent() ? Flux.just(refused.get())
-					: screenedStream(chatClientRequest, streamAdvisorChain));
+		// A fresh record of failures for each subscription.
+		return Flux.defer(() -> {
+			Screening screening = new Screening();
+			if (this.inputBattery == null) {
+				return screenedStream(chatClientRequest, streamAdvisorChain, screening);
+			}
+			// Screening blocks, so run it off the subscriber's thread.
+			return Mono.fromCallable(() -> Optional.ofNullable(screenInput(chatClientRequest, screening)))
+				.subscribeOn(this.scheduler)
+				.flatMapMany(refused -> refused.isPresent() ? Flux.just(refused.get())
+						: screenedStream(chatClientRequest, streamAdvisorChain, screening));
+		});
 	}
 
 	/**
@@ -241,22 +280,23 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 	 * With one it is held back until the reply is complete and screened: chunks already
 	 * emitted could not be taken back.
 	 */
-	private Flux<ChatClientResponse> screenedStream(ChatClientRequest request, StreamAdvisorChain chain) {
+	private Flux<ChatClientResponse> screenedStream(ChatClientRequest request, StreamAdvisorChain chain,
+			Screening screening) {
 		Flux<ChatClientResponse> stream = chain.nextStream(request);
-		if (this.outputBattery == null) {
-			return stream;
+		if (this.outputBattery != null) {
+			stream = stream.collectList()
+				.flatMapMany(chunks -> Mono.fromCallable(() -> Optional.ofNullable(screenOutput(chunks, screening)))
+					.subscribeOn(this.scheduler)
+					.flatMapMany(refused -> refused.isPresent() ? Flux.just(refused.get()) : Flux.fromIterable(chunks)));
 		}
-		return stream.collectList()
-			.flatMapMany(chunks -> Mono.fromCallable(() -> Optional.ofNullable(screenOutput(chunks)))
-				.subscribeOn(this.scheduler)
-				.flatMapMany(refused -> refused.isPresent() ? Flux.just(refused.get()) : Flux.fromIterable(chunks)));
+		return stream.map(screening::markFailures);
 	}
 
 	/**
 	 * Screens the user message.
 	 * @return the refusal to return in place of the call, or {@code null} to proceed
 	 */
-	private @Nullable ChatClientResponse screenInput(ChatClientRequest request) {
+	private @Nullable ChatClientResponse screenInput(ChatClientRequest request, Screening screening) {
 		if (this.inputBattery == null) {
 			return null;
 		}
@@ -269,7 +309,11 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 		if (!StringUtils.hasText(text)) {
 			return null;
 		}
-		DecisionGuardrail.Verdict verdict = this.inputBattery.screen(this.decisionModel, text, this.options);
+		DecisionGuardrail.Verdict verdict = screening.run(this.inputBattery, text, this.inputErrorPolicy,
+				INPUT_SCREENING_FAILED_CONTEXT_KEY);
+		if (verdict == null) {
+			return null;
+		}
 		if (shouldBlock(verdict)) {
 			logger.warn("The decision guardrail blocked the request ({} battery): {}", this.inputBattery.name(),
 					verdict.summary());
@@ -286,12 +330,16 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 	 * @return the refusal to return in place of the reply, or {@code null} to let it
 	 * through
 	 */
-	private @Nullable ChatClientResponse screenOutput(List<ChatClientResponse> reply) {
+	private @Nullable ChatClientResponse screenOutput(List<ChatClientResponse> reply, Screening screening) {
 		if (this.outputBattery == null) {
 			return null;
 		}
 		for (String text : ReplyTexts.of(reply)) {
-			DecisionGuardrail.Verdict verdict = this.outputBattery.screen(this.decisionModel, text, this.options);
+			DecisionGuardrail.Verdict verdict = screening.run(this.outputBattery, text, this.outputErrorPolicy,
+					OUTPUT_SCREENING_FAILED_CONTEXT_KEY);
+			if (verdict == null) {
+				continue;
+			}
 			if (shouldBlock(verdict)) {
 				logger.warn("The decision guardrail blocked the response ({} battery): {}", this.outputBattery.name(),
 						verdict.summary());
@@ -300,6 +348,34 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 			logReview(this.outputBattery, verdict);
 		}
 		return null;
+	}
+
+	/** Failures belong to a single call or stream, never to the advisor. */
+	private final class Screening {
+
+		private final Map<String, Boolean> failures = new HashMap<>();
+
+		DecisionGuardrail.@Nullable Verdict run(DecisionGuardrail battery, String text, ScreeningErrorPolicy policy,
+				String failureKey) {
+			try {
+				return battery.screen(decisionModel, text, options);
+			}
+			catch (RuntimeException ex) {
+				if (policy == ScreeningErrorPolicy.FAIL_CLOSED || !transientErrorPredicate.test(ex)) {
+					throw ex;
+				}
+				// A provider's exception message may contain the text it was asked to screen.
+				logger.warn("Proceeding after the {} battery failed to screen a text ({})", battery.name(),
+						ex.getClass().getSimpleName());
+				this.failures.put(failureKey, true);
+				return null;
+			}
+		}
+
+		ChatClientResponse markFailures(ChatClientResponse response) {
+			return this.failures.isEmpty() ? response : response.mutate().context(this.failures).build();
+		}
+
 	}
 
 	private boolean shouldBlock(DecisionGuardrail.Verdict verdict) {
@@ -424,6 +500,12 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 
 		private boolean blockOnReview;
 
+		private ScreeningErrorPolicy inputErrorPolicy = ScreeningErrorPolicy.FAIL_CLOSED;
+
+		private ScreeningErrorPolicy outputErrorPolicy = ScreeningErrorPolicy.FAIL_OPEN;
+
+		private Predicate<Throwable> transientErrorPredicate = DecisionModelErrors::isTransient;
+
 		private int order = DEFAULT_ORDER;
 
 		private Scheduler scheduler = BaseAdvisor.DEFAULT_SCHEDULER;
@@ -497,6 +579,41 @@ public final class DecisionGuardrailAdvisor implements CallAdvisor, StreamAdviso
 		 */
 		public Builder blockOnReview(boolean blockOnReview) {
 			this.blockOnReview = blockOnReview;
+			return this;
+		}
+
+		/**
+		 * Set the policy for transient input screening failures. Defaults to
+		 * {@link ScreeningErrorPolicy#FAIL_CLOSED} to keep unscreened prompts from the model.
+		 * @param inputErrorPolicy the policy for input screening
+		 * @return this builder
+		 */
+		public Builder inputErrorPolicy(ScreeningErrorPolicy inputErrorPolicy) {
+			Assert.notNull(inputErrorPolicy, "inputErrorPolicy must not be null");
+			this.inputErrorPolicy = inputErrorPolicy;
+			return this;
+		}
+
+		/**
+		 * Set the policy for transient output screening failures. Defaults to
+		 * {@link ScreeningErrorPolicy#FAIL_OPEN} to keep the generated reply.
+		 * @param outputErrorPolicy the policy for output screening
+		 * @return this builder
+		 */
+		public Builder outputErrorPolicy(ScreeningErrorPolicy outputErrorPolicy) {
+			Assert.notNull(outputErrorPolicy, "outputErrorPolicy must not be null");
+			this.outputErrorPolicy = outputErrorPolicy;
+			return this;
+		}
+
+		/**
+		 * Choose which screening failures can fail open. All others are rethrown.
+		 * @param transientErrorPredicate the test, by default {@link DecisionModelErrors#isTransient}
+		 * @return this builder
+		 */
+		public Builder transientErrorPredicate(Predicate<Throwable> transientErrorPredicate) {
+			Assert.notNull(transientErrorPredicate, "transientErrorPredicate must not be null");
+			this.transientErrorPredicate = transientErrorPredicate;
 			return this;
 		}
 

@@ -17,10 +17,7 @@
 package org.springaicommunity.decision.selfrefine;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springaicommunity.decision.common.AssistantAnswers;
 import org.springaicommunity.decision.common.DecisionContextKeys;
+import org.springaicommunity.decision.common.DecisionModelErrors;
 import org.springaicommunity.decision.judge.DecisionFinding;
 import org.springaicommunity.decision.judge.DecisionJudge;
 import org.springaicommunity.decision.judge.DecisionJudgeInput;
@@ -205,8 +203,6 @@ public class DecisionSelfRefineAdvisor implements CallAdvisor, StreamAdvisor {
 	public static final int BEFORE_TOOLS_ORDER = Ordered.HIGHEST_PRECEDENCE + 250;
 
 	private static final Logger logger = LoggerFactory.getLogger(DecisionSelfRefineAdvisor.class);
-
-	private static final String TRANSIENT_AI_EXCEPTION = "org.springframework.ai.retry.TransientAiException";
 
 	private static final String FEEDBACK = """
 			%s
@@ -446,20 +442,7 @@ public class DecisionSelfRefineAdvisor implements CallAdvisor, StreamAdvisor {
 	 * @return whether the failure is transient
 	 */
 	public static boolean isTransient(Throwable failure) {
-		Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-		for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
-			if (cause instanceof IOException || cause instanceof UncheckedIOException
-					|| cause instanceof TimeoutException) {
-				return true;
-			}
-			// By name: spring-ai-retry is not a dependency of this module.
-			for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
-				if (TRANSIENT_AI_EXCEPTION.equals(type.getName())) {
-					return true;
-				}
-			}
-		}
-		return false;
+		return DecisionModelErrors.isTransient(failure);
 	}
 
 	/**

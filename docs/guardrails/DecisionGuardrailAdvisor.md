@@ -267,6 +267,9 @@ DecisionGuardrailAdvisor advisor = DecisionGuardrailAdvisor.builder(decisionMode
 | `refusal(String)` | `"I can't help with that."` | Returned on a `BLOCK`. |
 | `supportMessage(String)` | a signposting message | Returned on a `SUPPORT`. |
 | `blockOnReview(boolean)` | `false` | Refuse a flagged turn, with the wording of [what was flagged](#a-hazard-keeps-its-own-action). |
+| `inputErrorPolicy(ScreeningErrorPolicy)` | `FAIL_CLOSED` | Stop before calling the chat model if input screening fails. |
+| `outputErrorPolicy(ScreeningErrorPolicy)` | `FAIL_OPEN` | Return the reply if output screening fails transiently. |
+| `transientErrorPredicate(Predicate<Throwable>)` | `DecisionModelErrors::isTransient` | Decide which failures may fail open. |
 | `order(int)` | `DEFAULT_ORDER` (`LOWEST_PRECEDENCE - 1000`) | Where in the chain this runs. See [where it sits](#where-it-sits). |
 | `scheduler(Scheduler)` | `BaseAdvisor.DEFAULT_SCHEDULER` | Runs the screening calls when streaming, since they block. |
 
@@ -280,6 +283,23 @@ The two factories are shorthands for the builder:
 | `DecisionGuardrailAdvisor.output(model)` | `builder(model).inputBattery(null).build()` |
 
 Use the builder form when you need a custom battery, wording or options for one direction.
+
+### When screening fails
+
+By default, an input timeout stops the turn before the prompt reaches the chat model.
+An output timeout lets the caller keep the reply. To require a completed screen in both
+directions, set `.outputErrorPolicy(DecisionGuardrailAdvisor.ScreeningErrorPolicy.FAIL_CLOSED)`.
+
+With `FAIL_OPEN`, the advisor logs a warning and sets the corresponding key to `true`
+in the response context, including on each chunk of a stream.
+
+- `DecisionGuardrailAdvisor.INPUT_SCREENING_FAILED_CONTEXT_KEY` means the prompt went through without a completed input screen.
+- `DecisionGuardrailAdvisor.OUTPUT_SCREENING_FAILED_CONTEXT_KEY` means at least one text in the reply could not be screened. The advisor still checks the remaining texts and can refuse the reply.
+
+Only transient failures can fail open. The default checks the exception and its causes
+for I/O errors, timeouts and Spring AI's `TransientAiException`. Use
+`transientErrorPredicate` to recognize provider-specific failures such as a rate limit.
+All other failures are rethrown.
 
 ## Where it sits
 

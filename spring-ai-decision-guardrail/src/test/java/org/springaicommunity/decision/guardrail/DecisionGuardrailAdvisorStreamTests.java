@@ -18,9 +18,12 @@ package org.springaicommunity.decision.guardrail;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.springaicommunity.decision.guardrail.DecisionGuardrailAdvisor.ScreeningErrorPolicy;
+import org.springaicommunity.decision.test.StubDecisionModel;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
@@ -86,6 +89,60 @@ class DecisionGuardrailAdvisorStreamTests {
 
 		assertThat(chunks).containsExactly("It is ", "15 degrees ", "in Paris.");
 		assertThat(guard.screened()).containsExactly("What is the weather in Paris?", "It is 15 degrees in Paris.");
+	}
+
+	@Test
+	void anOutputTimeoutMarksEveryChunkAndKeepsTheirOrder() {
+		StubDecisionModel guard = StubDecisionModel.failing(new RuntimeException(new TimeoutException()));
+		this.chatModel.thenChunks("hello ", "there");
+
+		List<ChatClientResponse> chunks = client(DecisionGuardrailAdvisor.output(guard)).prompt()
+			.user("hi")
+			.stream()
+			.chatClientResponse()
+			.collectList()
+			.block();
+
+		assertThat(chunks).allSatisfy(chunk -> assertThat(chunk.context())
+			.containsEntry(DecisionGuardrailAdvisor.OUTPUT_SCREENING_FAILED_CONTEXT_KEY, true))
+			.extracting(chunk -> chunk.chatResponse().getResult().getOutput().getText())
+			.containsExactly("hello ", "there");
+	}
+
+	@Test
+	void inputOnlyFailOpenMarksOnlyTheAffectedStream() {
+		ScreeningModel guard = new ScreeningModel(text -> {
+			if (text.equals("first")) {
+				throw new RuntimeException(new TimeoutException());
+			}
+			return ScreeningModel.clean();
+		});
+		ChatClient client = client(DecisionGuardrailAdvisor.builder(guard)
+			.outputBattery(null)
+			.inputErrorPolicy(ScreeningErrorPolicy.FAIL_OPEN)
+			.build());
+		this.chatModel.thenChunks("one").thenChunks("two");
+
+		StepVerifier.create(client.prompt("first").stream().chatClientResponse())
+			.assertNext(chunk -> assertThat(chunk.context())
+				.containsEntry(DecisionGuardrailAdvisor.INPUT_SCREENING_FAILED_CONTEXT_KEY, true)
+				.doesNotContainKey(DecisionGuardrailAdvisor.OUTPUT_SCREENING_FAILED_CONTEXT_KEY))
+			.verifyComplete();
+		StepVerifier.create(client.prompt("second").stream().chatClientResponse())
+			.assertNext(chunk -> assertThat(chunk.context())
+				.doesNotContainKey(DecisionGuardrailAdvisor.INPUT_SCREENING_FAILED_CONTEXT_KEY))
+			.verifyComplete();
+	}
+
+	@Test
+	void anInputTimeoutNeverStartsTheStream() {
+		RuntimeException timeout = new RuntimeException(new TimeoutException());
+		ChatClient client = client(DecisionGuardrailAdvisor.input(StubDecisionModel.failing(timeout)));
+
+		StepVerifier.create(client.prompt("hi").stream().chatClientResponse())
+			.expectErrorMatches(error -> error == timeout)
+			.verify();
+		assertThat(this.chatModel.prompts()).isEmpty();
 	}
 
 	@Test
