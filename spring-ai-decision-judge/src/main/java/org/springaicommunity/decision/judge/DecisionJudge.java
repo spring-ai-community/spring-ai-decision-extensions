@@ -116,6 +116,8 @@ public class DecisionJudge {
 
 	private final double minConfidence;
 
+	private final double yesNoMinConfidence;
+
 	private final boolean failOnInconclusive;
 
 	private final boolean failOnError;
@@ -128,12 +130,13 @@ public class DecisionJudge {
 	private final boolean needsInput;
 
 	private DecisionJudge(DecisionModel decisionModel, @Nullable DecisionOptions options,
-			List<DecisionCriterion> criteria, double minConfidence, boolean failOnInconclusive, boolean failOnError,
-			boolean failFast, Function<List<DecisionFinding>, String> feedbackRenderer) {
+			List<DecisionCriterion> criteria, double minConfidence, double yesNoMinConfidence, boolean failOnInconclusive,
+			boolean failOnError, boolean failFast, Function<List<DecisionFinding>, String> feedbackRenderer) {
 		this.decisionModel = decisionModel;
 		this.options = options;
 		this.criteria = List.copyOf(criteria);
 		this.minConfidence = minConfidence;
+		this.yesNoMinConfidence = yesNoMinConfidence;
 		this.failOnInconclusive = failOnInconclusive;
 		this.failOnError = failOnError;
 		this.failFast = failFast;
@@ -368,6 +371,13 @@ public class DecisionJudge {
 	}
 
 	private DecisionFinding evaluateYesNo(QuestionCriterion criterion, YesNoAnswer answer) {
+		double probability = answer.getProbability();
+		double confidence = Math.max(probability, 1.0d - probability);
+		if (confidence < this.yesNoMinConfidence) {
+			return new DecisionFinding(criterion, answer, inconclusiveOutcome(),
+					format("%s: neither yes nor no reached %.2f confidence (probability of yes: %.2f)",
+							criterion.name(), this.yesNoMinConfidence, probability));
+		}
 		if (answer.isYes(criterion.minimum())) {
 			return new DecisionFinding(criterion, answer, DecisionFinding.Outcome.PASSED, "");
 		}
@@ -543,6 +553,10 @@ public class DecisionJudge {
 		if (support == null || support >= this.minConfidence) {
 			return null;
 		}
+		return inconclusiveOutcome();
+	}
+
+	private DecisionFinding.Outcome inconclusiveOutcome() {
 		return this.failOnInconclusive ? DecisionFinding.Outcome.FAILED : DecisionFinding.Outcome.INCONCLUSIVE;
 	}
 
@@ -620,6 +634,8 @@ public class DecisionJudge {
 		private final List<DecisionCriterion> criteria = new ArrayList<>();
 
 		private double minConfidence = DEFAULT_MIN_CONFIDENCE;
+
+		private double yesNoMinConfidence = 0.5d;
 
 		private boolean failOnInconclusive = false;
 
@@ -738,7 +754,7 @@ public class DecisionJudge {
 		 * (or the rejected) options — not the answer's own {@code confidence}, which is
 		 * low whenever the mass is split, even between two passing levels. Raise it for
 		 * consequential decisions and lower it for reversible ones; yes/no questions are
-		 * unaffected.
+		 * governed separately by {@link #yesNoMinConfidence(double)}.
 		 *
 		 * <p>
 		 * When a provider reports no probabilities, the answer's own confidence stands in
@@ -751,6 +767,20 @@ public class DecisionJudge {
 		public Builder minConfidence(double minConfidence) {
 			Assert.isTrue(minConfidence >= 0.0d && minConfidence <= 1.0d, "minConfidence must be between 0 and 1");
 			this.minConfidence = minConfidence;
+			return this;
+		}
+
+		/**
+		 * Requires either yes or no to reach this probability before applying the
+		 * criterion's minimum. Below it the answer is inconclusive, subject to
+		 * {@link #failOnInconclusive(boolean)}. The default of {@code 0.5} admits every answer.
+		 * @param threshold the inclusive lower bound, from {@code 0.5} to {@code 1}
+		 * @return this builder
+		 * @since 0.6.0
+		 */
+		public Builder yesNoMinConfidence(double threshold) {
+			Assert.isTrue(threshold >= 0.5d && threshold <= 1.0d, "yesNoMinConfidence must be between 0.5 and 1");
+			this.yesNoMinConfidence = threshold;
 			return this;
 		}
 
@@ -811,7 +841,7 @@ public class DecisionJudge {
 			Assert.isTrue(this.criteria.stream().anyMatch(QuestionCriterion.class::isInstance),
 					"a judge must declare at least one question criterion; plain code checks need no judge");
 			return new DecisionJudge(this.decisionModel, this.options, this.criteria, this.minConfidence,
-					this.failOnInconclusive, this.failOnError, this.failFast, this.feedbackRenderer);
+					this.yesNoMinConfidence, this.failOnInconclusive, this.failOnError, this.failFast, this.feedbackRenderer);
 		}
 
 	}

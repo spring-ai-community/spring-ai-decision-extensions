@@ -16,7 +16,8 @@ answer", but "do not let software act on this one alone".
 !!! note "Yes/no answers carry no confidence, by design"
     A yes/no answer's probability already *is* its certainty. A `0.5` is the undecided case,
     so there is nothing a separate statistic would add. Only choices and scores report
-    confidence.
+    confidence. To leave close yes/no calls undecided, set
+    [`yesNoMinConfidence`](../judge/DecisionJudge.md) on the judge.
 
 !!! warning "Confidence can be missing"
     `getConfidence()` is `null` when the provider doesn't report it, and with Ollama and

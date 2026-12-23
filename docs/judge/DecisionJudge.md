@@ -50,6 +50,7 @@ classDiagram
         +check(String, Predicate~DecisionJudgeInput~, String) Builder
         +criterion(DecisionCriterion) Builder
         +minConfidence(double) Builder
+        +yesNoMinConfidence(double) Builder
         +failOnError(boolean) Builder
         +failFast(boolean) Builder
         +failOnInconclusive(boolean) Builder
@@ -266,6 +267,7 @@ text or conversation input with code checks is rejected with an `IllegalArgument
 | `check(String, Predicate<DecisionJudgeInput>, String)` | — | A [code check](#code-criteria): passes when the predicate returns `true`, otherwise reports the defect. |
 | `criterion(DecisionCriterion)` | — | Add a pre-built criterion of either kind. |
 | `minConfidence(double)` | `0.6` | How much of a choice's or score's probability must support its verdict; below it, `INCONCLUSIVE`. See [undecided, not failed](#low-confidence-is-undecided-not-failed). Yes/no criteria are unaffected. |
+| `yesNoMinConfidence(double)` | `0.5` | Require either yes or no to reach this probability before applying the criterion's minimum. Accepts values from `0.5` to `1`. |
 | `failOnInconclusive(boolean)` | `false` | Treat an undecided criterion as a failure. |
 | `failOnError(boolean)` | `false` | Treat a criterion the model refused to answer (`ERROR`) as a failure. |
 | `failFast(boolean)` | `false` | When a code check fails, skip the model call; the questions become `NOT_APPLICABLE`. |
@@ -426,6 +428,11 @@ the rubric you wrote. It is deterministic and more specific than a judge model's
   which is "Mostly helpful: minor gaps remain"
 - is_plausible: At least one value is impossible (scored 0.04, needs at least 0.70)
 ```
+
+With `yesNoMinConfidence(0.6)` and a minimum of `0.7`, a yes probability of `0.52` leaves
+the criterion undecided. At `0.40`, no has enough support to decide, so the criterion
+fails. At `0.70` it passes. Leave the confidence threshold at its default to judge
+every answer by the minimum alone.
 
 A failed yes/no criterion quotes the question's `whenNo` text, which is why it pays to write
 it as a statement about the input.

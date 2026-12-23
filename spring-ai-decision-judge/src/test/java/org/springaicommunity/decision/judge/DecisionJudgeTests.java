@@ -20,6 +20,9 @@ import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springaicommunity.decision.judge.DecisionCriterion.QuestionCriterion;
 import org.springaicommunity.decision.test.StubDecisionModel;
 
@@ -164,7 +167,7 @@ class DecisionJudgeTests {
 	}
 
 	@Test
-	void aYesNoAnswerIsNotGatedOnConfidenceBecauseItCarriesNone() {
+	void scoreAndChoiceConfidenceDoesNotGateYesNoAnswers() {
 		respondWith(Map.of("is_plausible", yesNo(0.99)));
 
 		DecisionJudge strict = DecisionJudge.builder(this.model)
@@ -174,6 +177,49 @@ class DecisionJudgeTests {
 			.build();
 
 		assertThat(strict.judge("q", "a").passed()).isTrue();
+	}
+
+	@Test
+	void keepsTheMinimumAsTheOnlyYesNoThresholdByDefault() {
+		respondWith(Map.of("is_plausible", yesNo(0.52)));
+		DecisionJudge judge = DecisionJudge.builder(this.model).yesNo("is_plausible", PLAUSIBLE, 0.7d).build();
+
+		assertThat(judge.judge("q", "a").failures()).hasSize(1);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0.48, INCONCLUSIVE", "0.50, INCONCLUSIVE", "0.52, INCONCLUSIVE", "0.40, FAILED", "0.60, FAILED",
+			"0.70, PASSED" })
+	void checksConfidenceOnEitherSideBeforeApplyingTheMinimum(double probability, DecisionFinding.Outcome expected) {
+		respondWith(Map.of("is_plausible", yesNo(probability)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.yesNo("is_plausible", PLAUSIBLE, 0.7d)
+			.yesNoMinConfidence(0.6d)
+			.build();
+
+		assertThat(judge.judge("q", "a").findings()).extracting(DecisionFinding::outcome).containsExactly(expected);
+	}
+
+	@Test
+	void strictModeReportsUncertaintyEvenWhenTheYesNoMinimumIsMet() {
+		respondWith(Map.of("is_plausible", yesNo(0.52)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.yesNo("is_plausible", PLAUSIBLE, 0.5d)
+			.yesNoMinConfidence(0.6d)
+			.failOnInconclusive(true)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.passed()).isFalse();
+		assertThat(verdict.feedback()).contains("0.52", "0.60").doesNotContain(PLAUSIBLE.getWhenNo());
+	}
+
+	@ParameterizedTest
+	@ValueSource(doubles = { 0.49d, 1.01d, Double.NaN })
+	void rejectsInvalidYesNoConfidence(double threshold) {
+		assertThatIllegalArgumentException()
+			.isThrownBy(() -> DecisionJudge.builder(this.model).yesNoMinConfidence(threshold));
 	}
 
 	@Test
