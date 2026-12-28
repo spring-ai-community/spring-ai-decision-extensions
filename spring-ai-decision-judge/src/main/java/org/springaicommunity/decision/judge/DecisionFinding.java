@@ -30,10 +30,23 @@ import org.springframework.ai.decision.answer.DecisionAnswer;
  * @param outcome whether the criterion passed, failed or could not be decided
  * @param detail a sentence naming the defect, ready to be handed back to the model as
  * feedback; empty when the criterion passed
+ * @param escalation whether a fallback was asked and supplied the decision
  * @author Christian Tzolov
  */
 public record DecisionFinding(DecisionCriterion criterion, @Nullable DecisionAnswer answer, Outcome outcome,
-		String detail) {
+		String detail, Escalation escalation) {
+
+	/**
+	 * Creates a finding without a fallback attempt.
+	 */
+	public DecisionFinding(DecisionCriterion criterion, @Nullable DecisionAnswer answer, Outcome outcome,
+			String detail) {
+		this(criterion, answer, outcome, detail, Escalation.NONE);
+	}
+
+	DecisionFinding withEscalation(Escalation escalation) {
+		return new DecisionFinding(this.criterion, this.answer, this.outcome, this.detail, escalation);
+	}
 
 	/**
 	 * @return the name of the criterion
@@ -47,6 +60,23 @@ public record DecisionFinding(DecisionCriterion criterion, @Nullable DecisionAns
 	 */
 	public boolean isFailure() {
 		return this.outcome == Outcome.FAILED;
+	}
+
+	/**
+	 * Whether a fallback supplied the answer. This is independent of whether the
+	 * answer passed the criterion.
+	 */
+	public enum Escalation {
+
+		/** The fallback was not asked. */
+		NONE,
+
+		/** The fallback decided the criterion and supplied this finding's answer. */
+		DECIDED,
+
+		/** The fallback could not decide, so the primary answer was kept. */
+		FAILED
+
 	}
 
 	/**

@@ -18,12 +18,10 @@ package org.springaicommunity.decision.judge;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -54,10 +52,9 @@ import org.springframework.util.StringUtils;
  * A Model-as-a-judge built out of atomic questions rather than one rubric prompt.
  *
  * <p>
- * Every criterion is answered against the same input in a single call to a
- * {@link DecisionModel}, so relevance, groundedness and plausibility can each be asked
- * and thresholded separately instead of being collapsed into one number by a judge model.
- * Composing the pass condition stays in Java, where it can be read and tested.
+ * The primary {@link DecisionModel} answers all questions against the same input in
+ * one call. Each question has its own pass condition. An optional
+ * {@link Builder#escalateTo fallback} can decide individual inconclusive questions.
  *
  * <p>
  * A criterion whose answer is already in the input — was a tool called, does the answer
@@ -112,6 +109,8 @@ public class DecisionJudge {
 
 	private final @Nullable DecisionOptions options;
 
+	private final @Nullable DecisionModel fallback;
+
 	private final List<DecisionCriterion> criteria;
 
 	private final double minConfidence;
@@ -128,10 +127,12 @@ public class DecisionJudge {
 	private final boolean needsInput;
 
 	private DecisionJudge(DecisionModel decisionModel, @Nullable DecisionOptions options,
-			List<DecisionCriterion> criteria, double minConfidence, boolean failOnInconclusive, boolean failOnError,
-			boolean failFast, Function<List<DecisionFinding>, String> feedbackRenderer) {
+			@Nullable DecisionModel fallback, List<DecisionCriterion> criteria, double minConfidence,
+			boolean failOnInconclusive, boolean failOnError, boolean failFast,
+			Function<List<DecisionFinding>, String> feedbackRenderer) {
 		this.decisionModel = decisionModel;
 		this.options = options;
+		this.fallback = fallback;
 		this.criteria = List.copyOf(criteria);
 		this.minConfidence = minConfidence;
 		this.failOnInconclusive = failOnInconclusive;
@@ -219,10 +220,6 @@ public class DecisionJudge {
 
 		// Declaration order: a dependency is always declared before its dependents, so
 		// its finding is final by the time a dependent reads it.
-		// Criteria whose answer did not settle the question, recorded before
-		// failOnInconclusive or failOnError turn them into FAILED: a dependent must not
-		// follow an undecided choice.
-		Set<String> undecided = new HashSet<>();
 		Map<String, DecisionFinding> byName = new LinkedHashMap<>();
 		for (DecisionCriterion criterion : this.criteria) {
 			DecisionFinding finding = decided.get(criterion.name());
@@ -231,22 +228,27 @@ public class DecisionJudge {
 				// Read through the map rather than getAnswer(), which throws. A partial
 				// response should degrade that one criterion, not abort the caller's
 				// whole chat call.
-				finding = evaluate((QuestionCriterion) criterion, response.getAnswers().get(criterion.name()),
-						undecided);
+				finding = evaluate((QuestionCriterion) criterion, response.getAnswers().get(criterion.name()));
 			}
 			if (criterion instanceof QuestionCriterion question && question.dependsOn() != null
 					&& finding.outcome() != DecisionFinding.Outcome.NOT_APPLICABLE) {
 				DecisionFinding target = byName.get(question.dependsOn().criterion());
 				Assert.state(target != null, "a dependency is declared before its dependents");
-				String unmet = unmetDependency(question.dependsOn(), target,
-						undecided.contains(question.dependsOn().criterion()));
+				String unmet = unmetDependency(question.dependsOn(), target);
 				if (unmet != null) {
 					finding = notApplicable(question, "does not apply, " + unmet);
 				}
 			}
+			// Only ask about a branch that applies, and settle it before its dependents.
+			if (this.fallback != null && finding.outcome() == DecisionFinding.Outcome.INCONCLUSIVE
+					&& criterion instanceof QuestionCriterion question) {
+				finding = escalate(this.fallback, input, question, finding);
+			}
 			byName.put(criterion.name(), finding);
 		}
-		List<DecisionFinding> findings = List.copyOf(byName.values());
+		// A strict policy can turn an undecided choice into FAILED. Apply it only
+		// after dependencies have seen which choices were actually decided.
+		List<DecisionFinding> findings = byName.values().stream().map(this::applyPolicy).toList();
 
 		boolean passed = findings.stream().noneMatch(DecisionFinding::isFailure);
 		String feedback = passed ? "" : this.feedbackRenderer.apply(findings);
@@ -254,21 +256,27 @@ public class DecisionJudge {
 		return new DecisionVerdict(passed, findings, response, feedback);
 	}
 
+	private DecisionFinding applyPolicy(DecisionFinding finding) {
+		if ((this.failOnInconclusive && finding.outcome() == DecisionFinding.Outcome.INCONCLUSIVE)
+				|| (this.failOnError && finding.outcome() == DecisionFinding.Outcome.ERROR)) {
+			return new DecisionFinding(finding.criterion(), finding.answer(), DecisionFinding.Outcome.FAILED,
+					finding.detail(), finding.escalation());
+		}
+		return finding;
+	}
+
 	/**
 	 * @return why the dependency is not met, or {@code null} when it is
 	 */
-	private @Nullable String unmetDependency(DecisionCriterion.Dependency dependency, DecisionFinding target,
-			boolean targetUndecided) {
-		if (dependency.chosen().isEmpty()) {
-			return target.outcome() == DecisionFinding.Outcome.PASSED ? null
-					: format("%s was %s", dependency.criterion(), target.outcome());
+	private @Nullable String unmetDependency(DecisionCriterion.Dependency dependency, DecisionFinding target) {
+		boolean passed = target.outcome() == DecisionFinding.Outcome.PASSED;
+		if (dependency.chosen().isEmpty() && passed) {
+			return null;
 		}
-		// A choice that was not decided — inconclusive, errored, not asked — selected
-		// nothing a dependent could rely on.
-		boolean decided = !targetUndecided && (target.outcome() == DecisionFinding.Outcome.PASSED
-				|| target.outcome() == DecisionFinding.Outcome.FAILED);
-		if (!decided || !(target.answer() instanceof ChoiceAnswer choice)) {
-			return format("%s was %s", dependency.criterion(), target.outcome());
+		// A choice that was not decided selected nothing a dependent could rely on.
+		boolean decided = passed || target.outcome() == DecisionFinding.Outcome.FAILED;
+		if (dependency.chosen().isEmpty() || !decided || !(target.answer() instanceof ChoiceAnswer choice)) {
+			return format("%s was %s", dependency.criterion(), applyPolicy(target).outcome());
 		}
 		// The branch follows the probability on the labels it names, by the same rule
 		// that
@@ -336,35 +344,43 @@ public class DecisionJudge {
 				format("%s: %s", criterion.name(), criterion.defect()));
 	}
 
-	private DecisionFinding evaluate(QuestionCriterion criterion, @Nullable DecisionAnswer answer,
-			Set<String> undecided) {
+	private DecisionFinding escalate(DecisionModel fallback, DecisionInput input, QuestionCriterion criterion,
+			DecisionFinding primary) {
+		DecisionAnswer answer;
+		try {
+			DecisionResponse response = fallback.call(input, Map.of(criterion.name(), criterion.question()));
+			// Only scores and choices can be inconclusive. The typed accessors reject
+			// a missing answer, a refusal or an answer of the wrong kind.
+			answer = criterion.question() instanceof ScoreQuestion ? response.getScore(criterion.name())
+					: response.getChoice(criterion.name());
+		}
+		catch (RuntimeException ex) {
+			// A failed fallback must not discard the rest of the primary verdict.
+			return primary.withEscalation(DecisionFinding.Escalation.FAILED);
+		}
+		DecisionFinding finding = evaluate(criterion, answer);
+		return finding.outcome() == DecisionFinding.Outcome.INCONCLUSIVE
+				? primary.withEscalation(DecisionFinding.Escalation.FAILED)
+				: finding.withEscalation(DecisionFinding.Escalation.DECIDED);
+	}
+
+	private DecisionFinding evaluate(QuestionCriterion criterion, @Nullable DecisionAnswer answer) {
 		if (answer == null) {
-			undecided.add(criterion.name());
-			return error(criterion, null,
+			return new DecisionFinding(criterion, null, DecisionFinding.Outcome.ERROR,
 					format("%s: the model returned no answer for this criterion", criterion.name()));
 		}
 		if (answer instanceof RefusalAnswer refusal) {
-			undecided.add(criterion.name());
 			String reason = StringUtils.hasText(refusal.getReason()) ? format(" (%s)", refusal.getReason()) : "";
-			return error(criterion, refusal,
+			return new DecisionFinding(criterion, refusal, DecisionFinding.Outcome.ERROR,
 					format("%s: the model refused to answer this criterion%s", criterion.name(), reason));
 		}
 		if (answer instanceof YesNoAnswer yesNo) {
 			return evaluateYesNo(criterion, yesNo);
 		}
 		if (answer instanceof ScoreAnswer score) {
-			return evaluateScore(criterion, score, undecided);
+			return evaluateScore(criterion, score);
 		}
-		return evaluateChoice(criterion, (ChoiceAnswer) answer, undecided);
-	}
-
-	/**
-	 * The instrument failed for this criterion, which says nothing about the answer. It
-	 * blocks only when the caller chose {@code failOnError}.
-	 */
-	private DecisionFinding error(QuestionCriterion criterion, @Nullable DecisionAnswer answer, String detail) {
-		return new DecisionFinding(criterion, answer,
-				this.failOnError ? DecisionFinding.Outcome.FAILED : DecisionFinding.Outcome.ERROR, detail);
+		return evaluateChoice(criterion, (ChoiceAnswer) answer);
 	}
 
 	private DecisionFinding evaluateYesNo(QuestionCriterion criterion, YesNoAnswer answer) {
@@ -379,13 +395,11 @@ public class DecisionJudge {
 						criterion.minimum()));
 	}
 
-	private DecisionFinding evaluateScore(QuestionCriterion criterion, ScoreAnswer answer, Set<String> undecided) {
+	private DecisionFinding evaluateScore(QuestionCriterion criterion, ScoreAnswer answer) {
 		boolean passes = scorePasses(criterion, answer);
 		Double support = scoreSupport(criterion, answer, passes);
-		DecisionFinding.Outcome inconclusive = checkConfidence(support);
-		if (inconclusive != null) {
-			undecided.add(criterion.name());
-			return new DecisionFinding(criterion, answer, inconclusive, format(
+		if (isInconclusive(support)) {
+			return new DecisionFinding(criterion, answer, DecisionFinding.Outcome.INCONCLUSIVE, format(
 					"%s: the rubric did not settle whether this reaches %.2f (%.2f of the probability supports the verdict, needs at least %.2f)",
 					criterion.name(), criterion.minimum(), support, this.minConfidence));
 		}
@@ -424,13 +438,11 @@ public class DecisionJudge {
 		return new DecisionFinding(criterion, answer, DecisionFinding.Outcome.FAILED, detail);
 	}
 
-	private DecisionFinding evaluateChoice(QuestionCriterion criterion, ChoiceAnswer answer, Set<String> undecided) {
+	private DecisionFinding evaluateChoice(QuestionCriterion criterion, ChoiceAnswer answer) {
 		boolean passes = choicePasses(criterion, answer);
 		Double support = choiceSupport(criterion, answer, passes);
-		DecisionFinding.Outcome inconclusive = checkConfidence(support);
-		if (inconclusive != null) {
-			undecided.add(criterion.name());
-			return new DecisionFinding(criterion, answer, inconclusive, format(
+		if (isInconclusive(support)) {
+			return new DecisionFinding(criterion, answer, DecisionFinding.Outcome.INCONCLUSIVE, format(
 					"%s: the options did not settle whether this is one of %s (%.2f of the probability supports the verdict, needs at least %.2f)",
 					criterion.name(), criterion.acceptedOptions(), support, this.minConfidence));
 		}
@@ -535,15 +547,10 @@ public class DecisionJudge {
 	 * can land here.
 	 * @param support the probability that supports the verdict, or {@code null} when the
 	 * provider reported nothing to measure it by
-	 * @return the outcome to report, or {@code null} when the verdict is decisive enough
+	 * @return whether the reported support falls short of the required confidence
 	 */
-	private DecisionFinding.@Nullable Outcome checkConfidence(@Nullable Double support) {
-		// Nothing to gate on: the provider reported neither probabilities nor a
-		// confidence, so the answer is acted on as given.
-		if (support == null || support >= this.minConfidence) {
-			return null;
-		}
-		return this.failOnInconclusive ? DecisionFinding.Outcome.FAILED : DecisionFinding.Outcome.INCONCLUSIVE;
+	private boolean isInconclusive(@Nullable Double support) {
+		return support != null && support < this.minConfidence;
 	}
 
 	private String describeNoSide(QuestionCriterion criterion) {
@@ -617,6 +624,8 @@ public class DecisionJudge {
 
 		private @Nullable DecisionOptions options;
 
+		private @Nullable DecisionModel fallback;
+
 		private final List<DecisionCriterion> criteria = new ArrayList<>();
 
 		private double minConfidence = DEFAULT_MIN_CONFIDENCE;
@@ -635,12 +644,28 @@ public class DecisionJudge {
 		}
 
 		/**
-		 * Sets the options sent with every call to the model, such as the model name.
+		 * Sets the options sent with each primary call, such as the model name.
 		 * @param options the options; {@code null} for the model's defaults
 		 * @return this builder
 		 */
 		public Builder options(@Nullable DecisionOptions options) {
 			this.options = options;
+			return this;
+		}
+
+		/**
+		 * Asks a fallback model once for each applicable, inconclusive criterion. It
+		 * receives the original input and just that question, using its own default
+		 * options. The same rubric and confidence threshold apply. If the fallback
+		 * cannot decide, the original finding stands. This happens before
+		 * {@link #failOnInconclusive} and before dependent criteria are resolved.
+		 * @param fallback the model to ask for a second opinion
+		 * @return this builder
+		 * @see DecisionFinding#escalation()
+		 */
+		public Builder escalateTo(DecisionModel fallback) {
+			Assert.notNull(fallback, "fallback must not be null");
+			this.fallback = fallback;
 			return this;
 		}
 
@@ -810,8 +835,8 @@ public class DecisionJudge {
 			// leave the verdict without a response to carry.
 			Assert.isTrue(this.criteria.stream().anyMatch(QuestionCriterion.class::isInstance),
 					"a judge must declare at least one question criterion; plain code checks need no judge");
-			return new DecisionJudge(this.decisionModel, this.options, this.criteria, this.minConfidence,
-					this.failOnInconclusive, this.failOnError, this.failFast, this.feedbackRenderer);
+			return new DecisionJudge(this.decisionModel, this.options, this.fallback, this.criteria,
+					this.minConfidence, this.failOnInconclusive, this.failOnError, this.failFast, this.feedbackRenderer);
 		}
 
 	}

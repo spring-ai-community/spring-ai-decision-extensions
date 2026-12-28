@@ -21,6 +21,7 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.springaicommunity.decision.judge.DecisionCriterion.QuestionCriterion;
+import org.springaicommunity.decision.judge.DecisionFinding.Escalation;
 import org.springaicommunity.decision.test.StubDecisionModel;
 
 import org.springframework.ai.decision.DecisionOptions;
@@ -511,9 +512,11 @@ class DecisionJudgeTests {
 
 	@Test
 	void skipsTheCallWhenACodeCheckFailsUnderFailFast() {
+		StubDecisionModel fallback = new StubDecisionModel();
 		DecisionJudge judge = DecisionJudge.builder(this.model)
 			.check("searched", input -> !input.toolCalls().isEmpty(), "no search was made")
 			.yesNo("is_plausible", PLAUSIBLE, 0.7d)
+			.escalateTo(fallback)
 			.failFast(true)
 			.build();
 
@@ -524,6 +527,7 @@ class DecisionJudgeTests {
 		assertThat(verdict.summary()).isEqualTo("passed=false [searched=FAILED, is_plausible=NOT_APPLICABLE]");
 		assertThat(verdict.feedback()).isEqualTo("- searched: no search was made");
 		assertThat(this.model.prompts()).isEmpty();
+		assertThat(fallback.prompts()).isEmpty();
 	}
 
 	@Test
@@ -808,6 +812,177 @@ class DecisionJudgeTests {
 		DecisionJudge judge = DecisionJudge.builder(this.model).choice("mode", MODE, "answered").build();
 
 		assertThat(judge.judge("q", "a").summary()).isEqualTo("passed=true [mode=INCONCLUSIVE]");
+	}
+
+	@Test
+	void escalatesOnlyTheInconclusiveQuestionAndKeepsThePrimaryResponse() {
+		ScoreAnswer uncertain = score(1.65, 0.1, 0.45, 0.0, 0.0, 0.55);
+		ScoreAnswer resolved = score(1.0);
+		ChoiceAnswer mode = choice("answered", 0.95);
+		respondWith(Map.of("mode", mode, "helpfulness", uncertain, "is_plausible", yesNo(0.1)));
+		StubDecisionModel fallback = new StubDecisionModel().respondWith(Map.of("helpfulness", resolved));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.options(DecisionOptions.builder().model("primary").build())
+			.choice("mode", MODE, "answered")
+			.score("helpfulness", HELPFULNESS, 2.0d)
+			.yesNo("is_plausible", PLAUSIBLE, 0.7d)
+			.escalateTo(fallback)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(this.model.prompts()).hasSize(1);
+		assertThat(fallback.prompts()).singleElement().satisfies(prompt -> {
+			assertThat(prompt.getInstructions()).isSameAs(this.model.lastPrompt().getInstructions());
+			assertThat(prompt.getQuestions()).containsExactly(Map.entry("helpfulness", HELPFULNESS));
+			assertThat(prompt.getOptions()).isNull();
+		});
+		assertThat(verdict.summary()).isEqualTo("passed=false [mode=PASSED, helpfulness=FAILED, is_plausible=FAILED]");
+		assertThat(verdict.findings()).extracting(DecisionFinding::escalation)
+			.containsExactly(Escalation.NONE, Escalation.DECIDED, Escalation.NONE);
+		assertThat(verdict.findings().get(0).answer()).isSameAs(mode);
+		assertThat(verdict.findings().get(1).answer()).isSameAs(resolved);
+		assertThat(verdict.response().getAnswer("helpfulness")).isSameAs(uncertain);
+		assertThat(verdict.feedback())
+			.contains("helpfulness: rated", "is_plausible:")
+			.doesNotContain("did not settle");
+	}
+
+	@Test
+	void neverEscalatesADecisiveVerdictEvenWhenTheTopLevelHasLowConfidence() {
+		respondWith(Map.of("helpfulness", score(2.5, 0.1, 0.0, 0.0, 0.5, 0.5), "mode", choice("answered", 0.95)));
+		StubDecisionModel fallback = new StubDecisionModel();
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.score("helpfulness", HELPFULNESS, 2.0d)
+			.choice("mode", MODE, "answered")
+			.escalateTo(fallback)
+			.build();
+
+		assertThat(judge.judge("q", "a").passed()).isTrue();
+		assertThat(fallback.prompts()).isEmpty();
+	}
+
+	@Test
+	void doesNotEscalateErrorsChecksOrSkippedQuestions() {
+		respondWith(Map.of("mode", refusal("cannot decide")));
+		StubDecisionModel fallback = new StubDecisionModel();
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.check("searched", input -> false, "no search was made")
+			.criterion(DecisionCriterion.score("helpfulness", HELPFULNESS, 2.0d).appliesWhen(input -> false))
+			.choice("mode", MODE, "answered")
+			.escalateTo(fallback)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.summary())
+			.isEqualTo("passed=false [searched=FAILED, helpfulness=NOT_APPLICABLE, mode=ERROR]");
+		assertThat(fallback.prompts()).isEmpty();
+	}
+
+	@Test
+	void resolvesDependenciesInOrderBeforeApplyingStrictPolicy() {
+		respondWith(Map.of("mode", choice("clarification_needed", 0.2), "helpfulness", score(1.0, 0.3),
+				"has_details", yesNo(0.95)));
+		StubDecisionModel fallback = new StubDecisionModel().respondWith(Map.of("mode", choice("answered", null)))
+			.respondWith(Map.of("helpfulness", score(3.0)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.choice("mode", MODE, "answered")
+			.criterion(DecisionCriterion.score("helpfulness", HELPFULNESS, 2.0d).whenChosen("mode", "answered"))
+			.criterion(DecisionCriterion.yesNo("has_details", DETAILS, 0.7d).whenPassed("helpfulness"))
+			.failOnInconclusive(true)
+			.escalateTo(fallback)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.summary()).isEqualTo("passed=true [mode=PASSED, helpfulness=PASSED, has_details=PASSED]");
+		assertThat(verdict.findings()).extracting(DecisionFinding::escalation)
+			.containsExactly(Escalation.DECIDED, Escalation.DECIDED, Escalation.NONE);
+		assertThat(fallback.prompts()).hasSize(2);
+	}
+
+	@Test
+	void neverEscalatesAQuestionOnABranchTheFallbackRuledOut() {
+		respondWith(Map.of("mode", choice("answered", 0.3), "helpfulness", score(2.0, 0.2)));
+		StubDecisionModel fallback = new StubDecisionModel()
+			.respondWith(Map.of("mode", choice("clarification_needed", 0.95)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.choice("mode", MODE, "answered")
+			.criterion(DecisionCriterion.score("helpfulness", HELPFULNESS, 2.0d).whenChosen("mode", "answered"))
+			.escalateTo(fallback)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.summary()).isEqualTo("passed=false [mode=FAILED, helpfulness=NOT_APPLICABLE]");
+		assertThat(verdict.notApplicable().get(0).escalation()).isEqualTo(Escalation.NONE);
+		assertThat(fallback.prompts()).hasSize(1);
+	}
+
+	@Test
+	void keepsTheOriginalAnswerAfterAFallbackFailureAndStillJudgesTheNextQuestion() {
+		ScoreAnswer uncertain = score(2.0, 0.2);
+		respondWith(Map.of("helpfulness", uncertain, "mode", choice("answered", 0.3)));
+		StubDecisionModel fallback = new StubDecisionModel().failWith(new IllegalStateException("offline"))
+			.respondWith(Map.of("mode", choice("answered", 0.95)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.score("helpfulness", HELPFULNESS, 2.0d)
+			.choice("mode", MODE, "answered")
+			.failOnError(true)
+			.escalateTo(fallback)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.summary()).isEqualTo("passed=true [helpfulness=INCONCLUSIVE, mode=PASSED]");
+		assertThat(verdict.inconclusive()).singleElement().satisfies(finding -> {
+			assertThat(finding.answer()).isSameAs(uncertain);
+			assertThat(finding.detail()).contains("0.20 of the probability");
+			assertThat(finding.escalation()).isEqualTo(Escalation.FAILED);
+		});
+	}
+
+	@Test
+	void aWeakFallbackOrARefusalDoesNotUnlockABranchEvenUnderStrictPolicy() {
+		ChoiceAnswer uncertain = choice("answered", 0.2);
+		respondWith(Map.of("mode", uncertain, "helpfulness", score(3.0, 0.3), "has_details", yesNo(0.95)));
+		StubDecisionModel fallback = new StubDecisionModel().respondWith(Map.of("mode", choice("answered", 0.7)))
+			.respondWith(Map.of("helpfulness", refusal("cannot decide")));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.choice("mode", MODE, "answered")
+			.score("helpfulness", HELPFULNESS, 2.0d)
+			.criterion(DecisionCriterion.yesNo("has_details", DETAILS, 0.7d).whenChosen("mode", "answered"))
+			.minConfidence(0.8)
+			.failOnInconclusive(true)
+			.escalateTo(fallback)
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.summary())
+			.isEqualTo("passed=false [mode=FAILED, helpfulness=FAILED, has_details=NOT_APPLICABLE]");
+		assertThat(verdict.notApplicable().get(0).detail()).isEqualTo("has_details: does not apply, mode was FAILED");
+		assertThat(verdict.failures()).extracting(DecisionFinding::escalation).containsOnly(Escalation.FAILED);
+		assertThat(verdict.findings().get(0).answer()).isSameAs(uncertain);
+	}
+
+	@Test
+	void ignoresAFallbackAnswerForADifferentQuestion() {
+		ScoreAnswer uncertain = score(2.0, 0.2);
+		respondWith(Map.of("helpfulness", uncertain));
+		StubDecisionModel other = new StubDecisionModel().respondWith(Map.of("helpfulness", yesNo(0.95)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.score("helpfulness", HELPFULNESS, 2.0d)
+			.escalateTo(prompt -> other.call(prompt.getInstructions(), Map.of("helpfulness", PLAUSIBLE)))
+			.build();
+
+		DecisionVerdict verdict = judge.judge("q", "a");
+
+		assertThat(verdict.inconclusive()).singleElement().satisfies(finding -> {
+			assertThat(finding.answer()).isSameAs(uncertain);
+			assertThat(finding.escalation()).isEqualTo(Escalation.FAILED);
+		});
 	}
 
 	private DecisionJudge branchingJudge() {

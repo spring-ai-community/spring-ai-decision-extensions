@@ -24,7 +24,7 @@ Each feature is its own artifact, so an application takes only what it uses.
 
 | Artifact | Class | What it does |
 | -------- | ----- | ------------ |
-| `spring-ai-decision-judge` | `DecisionJudge` | Judges an answer against atomic criteria, each with its own threshold, in one model call |
+| `spring-ai-decision-judge` | `DecisionJudge` | Judges an answer against atomic criteria, each with its own threshold, in one model call by default |
 | | `DecisionEvaluator` | The judge behind Spring AI's `Evaluator` interface |
 | `spring-ai-decision-self-refine` | `DecisionSelfRefineAdvisor` | Judges every chat response and retries with the defect as feedback |
 | `spring-ai-decision-guardrail` | `DecisionGuardrail` | A battery of hazards, each its own question and threshold, asked in one model call |

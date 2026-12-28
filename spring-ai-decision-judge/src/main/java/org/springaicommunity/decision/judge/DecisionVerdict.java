@@ -33,9 +33,9 @@ import org.springframework.ai.decision.DecisionResponse;
  *
  * @param passed whether every criterion was met
  * @param findings one finding per criterion, in declaration order
- * @param response the raw response, kept so callers can read probabilities, confidence
- * and the response metadata; {@code null} when no question was asked — every question
- * criterion was not applicable, or {@code failFast} skipped the call
+ * @param response the raw primary response, including the original answers even when a
+ * fallback decided a criterion. Read {@link DecisionFinding#answer()} for the answer
+ * used in the verdict. The response is {@code null} when no question was asked.
  * @param feedback the defects as text, empty when the verdict passed
  * @author Christian Tzolov
  */

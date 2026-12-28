@@ -210,7 +210,7 @@ public sealed interface DecisionCriterion permits DecisionCriterion.QuestionCrit
 		 *     .whenChosen("mode", "answered"))
 		 * }</pre>
 		 *
-		 * Every question is still answered in the one call, so the branch costs nothing.
+		 * The primary model answers both questions in the same call.
 		 * The branch is taken when at least half of the choice's probability, and at
 		 * least the judge's {@code minConfidence}, is on the named labels; when the
 		 * choice lands elsewhere, does not settle, or is not decided, this finding is

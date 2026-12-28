@@ -57,8 +57,10 @@ String answer = chatClient.prompt("What is the weather in Paris?").call().conten
 | `order(int)` | `DEFAULT_ORDER` (`LOWEST_PRECEDENCE - 2000`) | Where in the advisor chain this runs; `BEFORE_TOOLS_ORDER` to re-run tools on a retry. See [where it sits](#where-it-sits-and-why). |
 
 !!! note "Retry until it passes is not supported"
-    `maxRepeatAttempts` is capped deliberately. Each attempt is a model call *plus* a
-    judging call, and a criterion the model cannot satisfy would otherwise loop forever.
+    `maxRepeatAttempts` prevents an unsatisfiable criterion from causing an endless loop.
+    Each attempt can include a generation call, a primary judging call and, if configured,
+    one [fallback call](../judge/DecisionJudge.md#asking-a-fallback-model) per applicable
+    inconclusive criterion.
 
 ## What the judge can see
 
@@ -230,6 +232,9 @@ catch (DecisionSelfRefineFailedException ex) {
 ```
 
 ## When judging fails
+
+The advisor's error policy applies to exceptions that escape the judge. If an optional
+fallback cannot decide, the judge keeps the primary finding and applies `failOnInconclusive`.
 
 An outage of the decision model says nothing about the answer. By default the advisor
 **fails open** on transient failures: it logs a warning and returns the response it could

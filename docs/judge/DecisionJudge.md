@@ -1,8 +1,8 @@
 # DecisionJudge
 
-A model-as-a-judge built out of atomic questions rather than one rubric prompt. Every
-criterion is answered against the same input in a single call, and each keeps its own
-threshold.
+The primary model answers a set of questions about the same input in one call. Each
+question has its own threshold. An optional [fallback model](#asking-a-fallback-model)
+can give a second opinion on individual inconclusive answers.
 
 ```xml
 <dependency>
@@ -44,6 +44,7 @@ classDiagram
 
     class Builder {
         +options(DecisionOptions) Builder
+        +escalateTo(DecisionModel) Builder
         +yesNo(String, YesNoQuestion, double) Builder
         +score(String, ScoreQuestion, double) Builder
         +choice(String, ChoiceQuestion, String[]) Builder
@@ -99,10 +100,9 @@ classDiagram
     note for DecisionQuestion "permits YesNoQuestion,<br/>ChoiceQuestion, ScoreQuestion"
 ```
 
-The shape to take from this: a judge is **a list of criteria and nothing else**. It holds a
-`DecisionModel` and spends at most one call per `judge(...)`, whatever the number of
-criteria. It makes none when no question applies, or when `failFast` skips it. Code checks
-run locally and add nothing to that.
+A judge makes at most one primary call per `judge(...)`, whatever the number of criteria.
+It makes no calls when no question applies or when `failFast` skips the questions. Code
+checks run locally.
 
 ## How the judge, the advisor and the evaluator fit together
 
@@ -142,7 +142,7 @@ the dimensions separate.
 |---|---|---|
 | **Verdict** | prose to parse | typed answers |
 | **Dimensions** | one overall rating | one threshold per criterion |
-| **Cost of a third check** | a third prompt, or a longer one | negligible: same call |
+| **Cost of a third check** | a third prompt, or a longer one | included in the same primary call |
 | **Feedback** | generated, varies run to run | synthesised from your own rubric |
 | **Undecided** | indistinguishable from failed | reported as `INCONCLUSIVE` |
 | **Could not judge** | indistinguishable from failed | reported as `ERROR` |
@@ -259,7 +259,8 @@ text or conversation input with code checks is rejected with an `IllegalArgument
 
 | Builder method | Default | Description |
 |---|---|---|
-| `options(DecisionOptions)` | the model's defaults | Options sent with every judging call, such as the model name. |
+| `options(DecisionOptions)` | the model's defaults | Options sent to the primary model, such as the model name. |
+| `escalateTo(DecisionModel)` | off | Ask a [fallback model](#asking-a-fallback-model) about each applicable inconclusive criterion. |
 | `yesNo(String, YesNoQuestion, double)` | — | A criterion passing when the probability of yes is at or above the minimum. |
 | `score(String, ScoreQuestion, double)` | — | A criterion passing when at least half its probability is on the levels at or above the minimum. |
 | `choice(String, ChoiceQuestion, String...)` | — | A criterion passing when at least half its probability is on the accepted options. Validates that the options exist on the choice. |
@@ -309,9 +310,9 @@ DecisionJudge judge = DecisionJudge.builder(decisionModel)
     .build();
 ```
 
-- **The branch costs nothing.** Every question is answered in the one call, so
-  `has_details` is asked anyway, and the dependency is resolved in Java afterwards. Judge
-  frameworks built on chat models walk such a graph one model call per node.
+- **Branching adds no primary calls.** The primary model answers both questions in one
+  call. The judge resolves `mode`, including any fallback, before deciding whether
+  `has_details` applies.
 - **The branch follows the probability, not just the top option.** It is taken when at
   least half of the choice's probability, and at least `minConfidence`, is on the options
   `whenChosen` names. A choice split 0.51 to 0.49 selects nothing.
@@ -329,6 +330,42 @@ DecisionJudge judge = DecisionJudge.builder(decisionModel)
 `appliesWhen` and a dependency combine. `appliesWhen` is judged on the input before the
 call, and a false result means the question is not sent at all. The dependency is judged on
 the findings after the call.
+
+### Asking a fallback model
+
+Use `escalateTo` when a second model can help with uncertain scores or choices. For
+example, a small primary model might be confident about plausibility but split on
+helpfulness.
+
+```java
+DecisionJudge judge = DecisionJudge.builder(primaryModel)
+    .score("helpfulness", helpfulnessQuestion, 2.0d)
+    .yesNo("is_plausible", plausibleQuestion, 0.7d)
+    .escalateTo(fallbackModel)
+    .build();
+
+DecisionVerdict verdict = judge.judge(question, answer);
+for (DecisionFinding finding : verdict.findings()) {
+    System.out.println(finding.name() + " " + finding.outcome() + " " + finding.escalation());
+}
+```
+
+Both models implement `DecisionModel`. The fallback receives the **full original input**
+and just the named question, using its own model options. Each applicable `INCONCLUSIVE`
+criterion costs one additional call. Confident passes and failures, errors, code checks
+and skipped branches never trigger a call. The judge uses the same pass condition and
+`minConfidence` for both answers.
+
+| `finding.escalation()` | Which answer the finding uses |
+|---|---|
+| `NONE` | The original finding. The fallback was never asked. |
+| `DECIDED` | The fallback's answer, which can pass or fail the criterion. |
+| `FAILED` | The original answer. The fallback threw, refused, returned an unusable answer or was also inconclusive. |
+
+If the fallback cannot decide, `failOnInconclusive(true)` turns the unresolved finding
+into a failure. An unresolved choice never selects a branch, even under this policy.
+A successful fallback decision counts for `whenChosen` and `whenPassed`, feedback and
+the evaluator's score.
 
 ## Reading the verdict
 
@@ -358,6 +395,7 @@ classDiagram
         +DecisionAnswer answer
         +Outcome outcome
         +String detail
+        +Escalation escalation
         +name() String
         +isFailure() boolean
     }
@@ -382,9 +420,9 @@ classDiagram
     note for DecisionAnswer "permits YesNoAnswer, ChoiceAnswer,<br/>ScoreAnswer, RefusalAnswer"
 ```
 
-`response` is the untouched `DecisionResponse`, so the usage counts and the response id are
-there when you need them. It is `null` when no question was asked: every question was not
-applicable, or `failFast` skipped the call.
+`verdict.response()` is the untouched primary `DecisionResponse`. Its answers, usage and
+response id cover only the primary call. Read `finding.answer()` for the answer used in
+the verdict. The response is `null` when no question was asked.
 
 `summary()` is a one-line view of how every criterion landed:
 
@@ -392,7 +430,7 @@ applicable, or `failFast` skipped the call.
 passed=false [helpfulness=PASSED, is_plausible=FAILED]
 ```
 
-Each `DecisionFinding` carries its criterion, the raw answer, an `Outcome`, and a `detail`
+Each `DecisionFinding` carries its criterion, answer, `Outcome`, `Escalation` and a `detail`
 sentence ready to hand back to a model. The answer is `null` for a code check, for a
 criterion that was not asked, and for one set aside because its dependency was not met;
 what the model said about the last kind is still in `verdict.response()`. Only `FAILED`
@@ -500,7 +538,7 @@ costs you that one criterion, not the whole verdict.
 ## Testing with DecisionJudge
 
 A judge is a useful test oracle for an LLM feature. It can check meaning where
-`contains(...)` would be brittle, and it answers every criterion in one call. Asserting on
+`contains(...)` would be brittle, and it batches questions in one primary call. Asserting on
 `verdict.passed()` alone, however, fails with *Expecting value to be true but was false*,
 which hides which criterion failed. Pass the summary and the feedback as the assertion's
 description:
@@ -531,8 +569,8 @@ Three more habits make these tests trustworthy:
   criterion the model never decided pass silently.
 - **Assert on the failing criteria when you expect a failure**, not just on `passed()`:
   `assertThat(verdict.failures()).extracting(DecisionFinding::name).containsExactly("is_plausible")`.
-- **Keep tests that call a real model out of an ordinary build.** Each `judge(...)` is one
-  model call. Put them in `*IT` classes behind a Maven profile, and guard them on the
+- **Keep tests that call a real model out of an ordinary build.** Put them in `*IT`
+  classes behind a Maven profile, and guard them on the
   provider's key or server being available.
 
 To test the judge's own wiring (your thresholds, dependencies and code checks) without a

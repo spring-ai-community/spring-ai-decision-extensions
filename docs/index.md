@@ -40,7 +40,7 @@ double frustration = response.getScore("frustration").getValue();       // 1.1
 That API ships with Spring AI. **This project adds what you build on top of it:**
 
 - [`DecisionJudge`](judge/DecisionJudge.md): a model-as-a-judge built from atomic criteria
-  instead of one rubric prompt, each with its own threshold, all in one model call
+  instead of one rubric prompt, each with its own threshold, all in one model call by default
 - [`DecisionSelfRefineAdvisor`](self-refine/DecisionSelfRefineAdvisor.md): a `ChatClient`
   advisor that judges every response and retries the ones that fall short
 - [`DecisionGuardrailAdvisor`](guardrails/DecisionGuardrailAdvisor.md): advisors that

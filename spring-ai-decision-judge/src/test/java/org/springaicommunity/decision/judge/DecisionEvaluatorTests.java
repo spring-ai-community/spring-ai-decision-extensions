@@ -23,12 +23,14 @@ import org.junit.jupiter.api.Test;
 import org.springaicommunity.decision.test.StubDecisionModel;
 
 import org.springframework.ai.decision.input.FieldsInput;
+import org.springframework.ai.decision.question.ChoiceQuestion;
 import org.springframework.ai.decision.question.YesNoQuestion;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.evaluation.EvaluationRequest;
 import org.springframework.ai.evaluation.EvaluationResponse;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springaicommunity.decision.test.StubDecisionModel.choice;
 import static org.springaicommunity.decision.test.StubDecisionModel.yesNo;
 
 /**
@@ -92,6 +94,25 @@ class DecisionEvaluatorTests {
 
 		assertThat(result.isPass()).isTrue();
 		assertThat(result.getScore()).isEqualTo(1.0f);
+	}
+
+	@Test
+	void usesTheFallbackDecisionInTheScoreAndMetadata() {
+		this.model.respondWith(Map.of("tone", choice("dismissive", 0.2)));
+		StubDecisionModel fallback = new StubDecisionModel().respondWith(Map.of("tone", choice("helpful", 0.95)));
+		DecisionJudge judge = DecisionJudge.builder(this.model)
+			.choice("tone", ChoiceQuestion.of("What tone?", "helpful", "dismissive"), "helpful")
+			.escalateTo(fallback)
+			.build();
+
+		EvaluationResponse result = new DecisionEvaluator(judge).evaluate(new EvaluationRequest("q", "a"));
+
+		assertThat(result.isPass()).isTrue();
+		assertThat(result.getScore()).isEqualTo(1.0f);
+		assertThat(result.getMetadata().get(DecisionEvaluator.FINDINGS_METADATA_KEY))
+			.isEqualTo(Map.of("tone", "PASSED"));
+		DecisionVerdict verdict = (DecisionVerdict) result.getMetadata().get(DecisionEvaluator.VERDICT_METADATA_KEY);
+		assertThat(verdict.findings().get(0).escalation()).isEqualTo(DecisionFinding.Escalation.DECIDED);
 	}
 
 	private DecisionJudge twoQuestionJudge() {
